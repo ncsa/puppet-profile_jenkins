@@ -1,6 +1,6 @@
-﻿#!/bin/bash
+#!/bin/bash
 # ExecStopPost for jenkins.service, invoked as root via the "+" prefix in
-# /etc/systemd/system/jenkins.service.d/10-forensics.conf.
+# /etc/systemd/system/jenkins.service.d/zz-forensics.conf.
 #
 # Preserves an incident bundle only when the stop was not clean, so ordinary
 # puppet-driven restarts do not accumulate directories.
@@ -11,7 +11,6 @@ export LC_ALL=C
 
 ROOT=${FORENSICS_ROOT:-/u/jenkins-forensics}
 GC_DIR=${GC_LOG_DIR:-/u/jenkins-forensics/gc}
-KEEP_DUMPS=${KEEP_HEAP_DUMPS:-2}
 KEEP_INC=${KEEP_INCIDENTS:-20}
 OWNER=${JENKINS_USER:-jenkins}
 GROUP=${JENKINS_GROUP:-jenkins}
@@ -73,18 +72,13 @@ fi
 # Which dumps were on disk at crash time.
 ls -1t "$ROOT"/heap-*.hprof* 2>/dev/null | head -n 4 > "$dir/heapdumps.txt" || true
 
-# Compress any dump still uncompressed (the OOM hook is best-effort).
-for f in "$ROOT"/*.hprof; do
-  [ -f "$f" ] || continue
-  if command -v ionice >/dev/null 2>&1; then
-    (nice -n 19 ionice -c 3 gzip -1 -- "$f") >/dev/null 2>&1 &
-  else
-    (nice -n 19 gzip -1 -- "$f") >/dev/null 2>&1 &
-  fi
-done
+# Dumps are NOT compressed here. This script is part of the unit's stop job, so
+# a gzip either runs in the foreground (blocking the restart for minutes, and
+# being killed at TimeoutStopSec) or in the background (killed with the cgroup
+# the moment the JVM restarts). jenkins-forensics.sh does it from its own unit
+# a few minutes later, which is the only place it survives.
 
-# Retention by count.
-ls -1t "$ROOT"/heap-*.hprof* 2>/dev/null | tail -n +$((KEEP_DUMPS + 1)) | xargs -r rm -f 2>/dev/null
+# Retention by count. Dumps are pruned by the sampler so there is one policy.
 ls -1dt "$ROOT"/incidents/*/ 2>/dev/null | tail -n +$((KEEP_INC + 1)) | xargs -r rm -rf 2>/dev/null
 ls -1t "$GC_DIR"/*.log 2>/dev/null | tail -n +9 | xargs -r rm -f 2>/dev/null
 

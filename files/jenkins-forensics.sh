@@ -1,4 +1,4 @@
-﻿#!/bin/bash
+#!/bin/bash
 # Cheap, space-bounded JVM evidence capture for the Jenkins controller.
 #
 # Runs every few minutes from jenkins-forensics.timer as the *jenkins* user,
@@ -11,6 +11,12 @@
 #   >=88%            jcmd JFR.dump             -> allocation stacks + path-to-GC-roots
 #   >=95% (armed)    jcmd GC.heap_dump -gz=1   -> only if HEAP_DUMP_PERCENT > 0
 #
+# Before any of that it maintains the evidence directory: renames dumps the OOM
+# hook did not get to, prunes to KEEP_HEAP_DUMPS, deletes the oldest dump when
+# the volume is below MIN_FREE_MB, and compresses one dump per run. That part
+# runs even when the controller is down, which is the case that matters after a
+# crash loop filled the volume.
+#
 # Everything it writes is bounded by count; /etc/tmpfiles.d/jenkins-forensics.conf
 # bounds it by age as a backstop.
 set -u
@@ -20,10 +26,11 @@ export LC_ALL=C
 
 ROOT=${FORENSICS_ROOT:-/u/jenkins-forensics}
 JFR_NAME=${JFR_NAME:-jenkins}
-MIN_FREE_MB=${MIN_FREE_MB:-102400}
+MIN_FREE_MB=${MIN_FREE_MB:-35840}
 KEEP_DUMPS=${KEEP_HEAP_DUMPS:-2}
 KEEP_SMALL=${KEEP_SMALL:-20}
-KEEP_JFR=${KEEP_JFR:-4}
+KEEP_JFR=${KEEP_JFR_DUMPS:-${KEEP_JFR:-4}}
+COMPRESS_DUMPS=${COMPRESS_DUMPS:-1}
 THR_PCT=${THREAD_PERCENT:-70}
 HIST_PCT=${HISTOGRAM_PERCENT:-80}
 HIST_MAX=${HISTOGRAM_MAX_PERCENT:-92}
@@ -32,6 +39,118 @@ DUMP_PCT=${HEAP_DUMP_PERCENT:-0}
 JCMD=${JCMD:-jcmd}
 
 log() { printf 'jenkins-forensics: %s\n' "$*" >&2; }
+
+# =============================================================================
+# Evidence maintenance
+#
+# This runs in this unit's own cgroup, so it survives the Jenkins restart. The
+# OOM hook and ExecStopPost cannot do this work: they are forked into the
+# service cgroup and systemd SIGTERMs the cgroup the moment the JVM exits, so
+# any compression started there dies and leaves an uncompressed dump behind.
+# For the same reason every step here is foreground - a backgrounded child of
+# a oneshot unit is killed as soon as this script exits.
+#
+# Order matters: rename first so retention sees the real dump names, prune to
+# the keep count, free space if the volume is below the gate, then compress the
+# newest dump (the one retention is meant to preserve) and prune again.
+# =============================================================================
+
+free_mb() { df -Pm "$1" 2>/dev/null | awk 'NR==2{print $4}'; }
+
+# Newest first, raw and compressed, including dumps the hook never renamed.
+dump_list() {
+  find "$ROOT" -maxdepth 1 -type f \
+    \( -name 'heap-*.hprof' -o -name 'heap-*.hprof.gz' -o -name 'java_pid*.hprof' \) \
+    -printf '%T@ %p\n' 2>/dev/null | sort -rn | cut -d' ' -f2-
+}
+
+compress_file() {
+  if command -v ionice >/dev/null 2>&1; then
+    nice -n 19 ionice -c 3 gzip -1 -- "$1"
+  else
+    nice -n 19 gzip -1 -- "$1"
+  fi
+}
+
+# A dump named java_pid<N>.hprof means the OOM hook was killed before its
+# rename won the race. Order it by the file's own mtime, not by now.
+reap_dumps() {
+  local f pid mt
+  for f in "$ROOT"/java_pid*.hprof; do
+    [ -f "$f" ] || continue
+    pid=${f##*/java_pid}
+    pid=${pid%.hprof}
+    mt=$(date -u -r "$f" +%Y%m%dT%H%M%SZ 2>/dev/null) || mt=$(date -u +%Y%m%dT%H%M%SZ)
+    if mv -f -- "$f" "$ROOT/heap-$mt-pid$pid.hprof" 2>/dev/null; then
+      log "reaped un-renamed dump $f"
+    fi
+  done
+}
+
+prune_dumps() {
+  local f
+  dump_list | tail -n +$((KEEP_DUMPS + 1)) | while read -r f; do
+    rm -f -- "$f" 2>/dev/null && log "pruned $f"
+  done
+}
+
+# Availability of the controller beats old evidence: if the volume is below the
+# gate, delete the oldest dump until it is not. The newest is deleted last.
+ensure_free() {
+  local gate=$MIN_FREE_MB f avail
+  while :; do
+    avail=$(free_mb "$ROOT")
+    avail=${avail:-0}
+    [ "$avail" -lt "$gate" ] || break
+    f=$(dump_list | tail -n 1)
+    [ -n "${f:-}" ] || break
+    rm -f -- "$f" 2>/dev/null || break
+    log "deleted $f: ${avail}MiB free is below the ${gate}MiB gate"
+  done
+}
+
+# One dump per run, newest first, and only once it is stable (the JVM that
+# wrote it is long gone and a restart has happened) and there is room for the
+# output: gzip needs the source and the result on disk at the same time.
+compress_newest_dump() {
+  [ "$COMPRESS_DUMPS" = "1" ] || return 0
+  local f size need avail
+  f=$(dump_list | grep -E '\.hprof$' | head -n 1)
+  [ -n "${f:-}" ] || return 0
+  if [ -n "$(find "$f" -maxdepth 0 -mmin -10 2>/dev/null)" ]; then
+    log "not compressing $f yet: written less than 10 minutes ago"
+    return 0
+  fi
+  size=$(stat -c %s -- "$f" 2>/dev/null || echo 0)
+  need=$(( size / 1048576 / 4 + 512 ))
+  avail=$(free_mb "$ROOT")
+  avail=${avail:-0}
+  if [ "$avail" -lt "$need" ]; then
+    log "not compressing $f: needs about ${need}MiB free, have ${avail}MiB"
+    return 0
+  fi
+  log "compressing $f ($((size / 1048576))MiB)"
+  rm -f -- "$f.gz" 2>/dev/null
+  if compress_file "$f"; then
+    log "compressed $f"
+  else
+    rm -f -- "$f.gz" 2>/dev/null
+    log "gzip failed on $f"
+  fi
+}
+
+maintain_evidence() {
+  [ -d "$ROOT" ] || return 0
+  reap_dumps
+  prune_dumps
+  ensure_free
+  compress_newest_dump
+  prune_dumps
+}
+
+# Runs before the JVM liveness check on purpose: this is exactly when a crash
+# loop has filled the volume and nothing else is going to clean it up.
+maintain_evidence
 
 PID=$(systemctl show -p MainPID --value jenkins 2>/dev/null || true)
 case "${PID:-0}" in '' | 0) exit 0 ;; esac
@@ -127,8 +246,12 @@ if [ "$DUMP_PCT" -gt 0 ] && [ "$pct" -ge "$DUMP_PCT" ] && [ ! -e "$STATE/dump" ]
       log "gzip heap dump written to $out.gz"
       : > "$STATE/dump"
     elif "$JCMD" "$PID" GC.heap_dump "$out" >/dev/null 2>&1; then
-      log "heap dump written to $out (compressing in background)"
-      (nice -n 19 gzip -1 -- "$out") >/dev/null 2>&1 &
+      # Foreground: a backgrounded gzip would die with this oneshot unit and
+      # leave the dump uncompressed, which is the bug this script exists to fix.
+      log "heap dump written to $out, compressing"
+      if compress_file "$out"; then
+        log "compressed to $out.gz"
+      fi
       : > "$STATE/dump"
     else
       log "heap dump failed (not armed or command rejected)"
@@ -137,11 +260,11 @@ if [ "$DUMP_PCT" -gt 0 ] && [ "$pct" -ge "$DUMP_PCT" ] && [ ! -e "$STATE/dump" ]
 fi
 
 # --- retention by count -------------------------------------------------------
+# Heap dumps are pruned by maintain_evidence() so there is a single policy.
 ls -1t "$ROOT"/histogram-* 2>/dev/null | tail -n +$((KEEP_SMALL + 1)) | xargs -r rm -f 2>/dev/null
 ls -1t "$ROOT"/threads-* 2>/dev/null | tail -n +$((KEEP_SMALL + 1)) | xargs -r rm -f 2>/dev/null
 ls -1t "$ROOT"/conns-* 2>/dev/null | tail -n +$((KEEP_SMALL + 1)) | xargs -r rm -f 2>/dev/null
 ls -1t "$ROOT"/jfr-*.jfr 2>/dev/null | tail -n +$((KEEP_JFR + 1)) | xargs -r rm -f 2>/dev/null
-ls -1t "$ROOT"/heap-*.hprof* 2>/dev/null | tail -n +$((KEEP_DUMPS + 1)) | xargs -r rm -f 2>/dev/null
 find "$ROOT/state" -mindepth 1 -maxdepth 1 -type d -mtime +2 -exec rm -rf {} + 2>/dev/null
 
 exit 0

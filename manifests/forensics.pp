@@ -41,7 +41,9 @@
 # @param min_free_mb           Refuse to start a VOLUNTARY heap dump below this much free
 #                              space. Sized for raw dump + gzip output simultaneously.
 # @param keep_heap_dumps       How many .hprof/.hprof.gz to keep.
+# @param keep_jfr_dumps        How many JFR dumps to keep.
 # @param keep_incidents        How many incident bundles to keep.
+# @param compress_dumps        gzip heap dumps from the sampler (not from the OOM hook).
 # @param thread_percent        Heap % at which one thread dump + fd/ssh counters are taken.
 # @param histogram_percent     Heap % at which one live class histogram is taken (full GC).
 # @param histogram_max_percent Never take that histogram above this % (it forces a full GC).
@@ -60,7 +62,9 @@ class profile_jenkins::forensics (
   String  $gc_log_dir            = '/u/jenkins-forensics/gc',
   Integer $min_free_mb           = 35840,
   Integer $keep_heap_dumps       = 2,
+  Integer $keep_jfr_dumps        = 4,
   Integer $keep_incidents        = 20,
+  Boolean $compress_dumps        = true,
   Integer $thread_percent        = 70,
   Integer $histogram_percent     = 80,
   Integer $histogram_max_percent = 92,
@@ -134,7 +138,9 @@ class profile_jenkins::forensics (
       "JFR_NAME=${jfr_name}",
       "MIN_FREE_MB=${min_free_mb}",
       "KEEP_HEAP_DUMPS=${keep_heap_dumps}",
+      "KEEP_JFR_DUMPS=${keep_jfr_dumps}",
       "KEEP_INCIDENTS=${keep_incidents}",
+      "COMPRESS_DUMPS=${compress_dumps ? { true => '1', default => '0' }}",
       "THREAD_PERCENT=${thread_percent}",
       "HISTOGRAM_PERCENT=${histogram_percent}",
       "HISTOGRAM_MAX_PERCENT=${histogram_max_percent}",
@@ -183,6 +189,14 @@ class profile_jenkins::forensics (
       source => 'puppet:///modules/profile_jenkins/jenkins-histogram-diff.sh',
     }
 
+    file { '/usr/local/sbin/jenkins-forensics-preflight.sh':
+      ensure => file,
+      owner  => 'root',
+      group  => 'root',
+      mode   => '0755',
+      source => 'puppet:///modules/profile_jenkins/jenkins-forensics-preflight.sh',
+    }
+
     $unit_service = [
       '[Unit]',
       'Description=Jenkins controller JVM forensics sampler',
@@ -190,6 +204,9 @@ class profile_jenkins::forensics (
       '',
       '[Service]',
       'Type=oneshot',
+      '# A 28 GiB gzip runs in the foreground of this oneshot unit, so give it',
+      '# room; the timer simply does not fire again while a run is active.',
+      'TimeoutStartSec=3600',
       "User=${user}",
       "Group=${group}",
       'Nice=10',
@@ -272,8 +289,6 @@ class profile_jenkins::forensics (
       # systemd::dropin_file), so these scalar directives win deterministically.
       # That file carries only Environment= lines, so the only overlap risk is if
       # someone later puts Restart=/TimeoutStopSec= into jenkins::service_override.
-      $evidence_dirs = "${root} ${root}/jfr ${gc_log_dir}"
-
       $dropin = [
         '# Managed by profile_jenkins::forensics',
         '[Unit]',
@@ -283,7 +298,7 @@ class profile_jenkins::forensics (
         'StartLimitIntervalSec=1800',
         'StartLimitBurst=12',
         '# The JVM writes the heap dump, the live JFR repository and the GC log to',
-        '# these paths. Ordering on their backing mount means ExecStartPre cannot',
+        '# these paths. Ordering on their backing mount means the preflight cannot',
         '# create the directory on a root filesystem that still has 3.6 GB free and',
         '# then take a 28 GiB dump there when the volume is late.',
         "RequiresMountsFor=${root} ${gc_log_dir}",
@@ -301,9 +316,11 @@ class profile_jenkins::forensics (
         '# the full 90s systemd default, then SIGKILL).',
         'TimeoutStopSec=40',
         '',
-        '# Guarantee the dump/JFR/GC-log targets exist before the JVM starts. "-"',
-        '# keeps a directory problem from blocking start-up.',
-        "ExecStartPre=-+/usr/bin/install -d -m 0750 -o ${user} -g ${group} ${evidence_dirs}",
+        '# Create the dump/JFR/GC-log targets and free space before the JVM opens',
+        '# its log file: -Xlog is fatal when the file cannot be created, so a full',
+        '# evidence volume would otherwise become a restart loop. "-" keeps the',
+        '# preflight from ever blocking a start.',
+        'ExecStartPre=-+/usr/local/sbin/jenkins-forensics-preflight.sh',
         '',
         '# "-" so a broken postmortem can never mark the unit failed or delay the',
         '# restart; "+" so journalctl -u jenkins works without adding jenkins to',
@@ -350,6 +367,7 @@ class profile_jenkins::forensics (
       '/usr/local/sbin/jenkins-postmortem.sh',
       '/usr/local/sbin/jenkins-oom-hook.sh',
       '/usr/local/sbin/jenkins-histogram-diff.sh',
+      '/usr/local/sbin/jenkins-forensics-preflight.sh',
     ]
 
     # before => so "systemctl disable --now" still finds the timer unit file.
