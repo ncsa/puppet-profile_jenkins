@@ -53,6 +53,12 @@
 # @param heap_dump_percent     Heap % at which to dump while alive. 0 disables.
 # @param jfr_name              Flight recording name (must match -XX:StartFlightRecording).
 # @param interval              Sampler period, systemd time span syntax (5min, 1h).
+# @param jvm_watchdog          Restart jenkins when the JVM is alive but frozen.
+# @param watchdog_url          Local URL the watchdog probes.
+# @param watchdog_interval     Watchdog period.
+# @param watchdog_timeout      Seconds a single HTTP probe may take.
+# @param watchdog_failures     Consecutive frozen probes before the restart.
+# @param watchdog_grace        Seconds a new JVM is left alone.
 # @param manage_dropin         Manage the jenkins.service drop-in (Restart, Exec hooks).
 class profile_jenkins::forensics (
   Boolean $enabled               = false,
@@ -76,6 +82,12 @@ class profile_jenkins::forensics (
   Integer $heap_dump_percent     = 0,
   String  $jfr_name              = 'jenkins',
   String  $interval              = '5min',
+  Boolean $jvm_watchdog          = false,
+  String  $watchdog_url          = 'http://127.0.0.1:8080/login',
+  String  $watchdog_interval     = '5min',
+  Integer $watchdog_timeout      = 10,
+  Integer $watchdog_failures     = 3,
+  Integer $watchdog_grace        = 900,
   Boolean $manage_dropin         = true,
 ) {
   # Best-effort lint against the half-on state. The flags are jenkins module data
@@ -151,6 +163,10 @@ class profile_jenkins::forensics (
       "JFR_PERCENT=${jfr_percent}",
       "JCMD_TIMEOUT=${jcmd_timeout}",
       "DUMP_TIMEOUT=${dump_timeout}",
+      "WATCHDOG_URL=${watchdog_url}",
+      "WATCHDOG_TIMEOUT=${watchdog_timeout}",
+      "WATCHDOG_FAILURES=${watchdog_failures}",
+      "WATCHDOG_GRACE=${watchdog_grace}",
       "HEAP_DUMP_PERCENT=${heap_dump_percent}",
     ].join("\n")
 
@@ -271,6 +287,99 @@ class profile_jenkins::forensics (
       ],
     }
 
+    # Frozen-JVM watchdog. A deadlocked VM operation or an unreachable safepoint
+    # produces no OutOfMemoryError, no exit status and no log line: the unit
+    # stays "active (running)", Restart= never fires, and the controller serves
+    # nothing. That was the December 2026 outage: gc log, JFR repository and
+    # jcmd attach all stopped at 2026-12-04T00:01:29Z, no CPU was burnt, and
+    # nothing noticed for four days. The probe restarts jenkins only when the
+    # HTTP port is silent AND jcmd cannot reach the JVM, after several
+    # consecutive failed probes. Off by default: it restarts the controller
+    # without asking anybody.
+    $watchdog_files = [
+      '/etc/systemd/system/jenkins-forensics-watchdog.service',
+      '/etc/systemd/system/jenkins-forensics-watchdog.timer',
+      '/usr/local/sbin/jenkins-forensics-watchdog.sh',
+    ]
+
+    if $jvm_watchdog {
+      $watchdog_service = [
+        '[Unit]',
+        'Description=Restart a frozen Jenkins controller JVM',
+        'After=jenkins.service',
+        '',
+        '[Service]',
+        'Type=oneshot',
+        'User=root',
+        'ExecStart=/usr/local/sbin/jenkins-forensics-watchdog.sh',
+        'TimeoutStartSec=300',
+        '',
+      ].join("\n")
+
+      $watchdog_timer = [
+        '[Unit]',
+        'Description=Probe the Jenkins controller for a frozen JVM',
+        '',
+        '[Timer]',
+        "OnBootSec=${watchdog_interval}",
+        "OnUnitActiveSec=${watchdog_interval}",
+        'AccuracySec=30s',
+        'Unit=jenkins-forensics-watchdog.service',
+        '',
+        '[Install]',
+        'WantedBy=timers.target',
+        '',
+      ].join("\n")
+
+      file { '/usr/local/sbin/jenkins-forensics-watchdog.sh':
+        ensure => file,
+        owner  => 'root',
+        group  => 'root',
+        mode   => '0755',
+        source => 'puppet:///modules/profile_jenkins/jenkins-forensics-watchdog.sh',
+      }
+
+      file { '/etc/systemd/system/jenkins-forensics-watchdog.service':
+        ensure  => file,
+        owner   => 'root',
+        group   => 'root',
+        mode    => '0644',
+        content => $watchdog_service,
+        notify  => Exec['jenkins-forensics-daemon-reload'],
+      }
+
+      file { '/etc/systemd/system/jenkins-forensics-watchdog.timer':
+        ensure  => file,
+        owner   => 'root',
+        group   => 'root',
+        mode    => '0644',
+        content => $watchdog_timer,
+        notify  => Exec['jenkins-forensics-daemon-reload'],
+      }
+
+      service { 'jenkins-forensics-watchdog.timer':
+        ensure  => running,
+        enable  => true,
+        require => [
+          File['/etc/systemd/system/jenkins-forensics-watchdog.service'],
+          File['/etc/systemd/system/jenkins-forensics-watchdog.timer'],
+          Exec['jenkins-forensics-daemon-reload'],
+        ],
+      }
+    } else {
+      exec { 'jenkins-forensics-watchdog-off':
+        command => 'systemctl disable --now jenkins-forensics-watchdog.timer',
+        onlyif  => 'systemctl is-enabled jenkins-forensics-watchdog.timer >/dev/null 2>&1',
+        path    => ['/usr/bin', '/bin'],
+        before  => File[$watchdog_files],
+      }
+
+      file { $watchdog_files:
+        ensure => absent,
+        notify => Exec['jenkins-forensics-daemon-reload'],
+      }
+    }
+
     # Backstop retention: the scripts prune by count, tmpfiles prunes by age in
     # case the sampler never runs again (e.g. jenkins stuck in a crash loop).
     $tmpfiles = [
@@ -374,12 +483,22 @@ class profile_jenkins::forensics (
       '/usr/local/sbin/jenkins-oom-hook.sh',
       '/usr/local/sbin/jenkins-histogram-diff.sh',
       '/usr/local/sbin/jenkins-forensics-preflight.sh',
+      '/usr/local/sbin/jenkins-forensics-watchdog.sh',
+      '/etc/systemd/system/jenkins-forensics-watchdog.service',
+      '/etc/systemd/system/jenkins-forensics-watchdog.timer',
     ]
 
     # before => so "systemctl disable --now" still finds the timer unit file.
     exec { 'jenkins-forensics-standdown':
       command => 'systemctl disable --now jenkins-forensics.timer',
       onlyif  => 'systemctl is-enabled jenkins-forensics.timer >/dev/null 2>&1',
+      path    => ['/usr/bin', '/bin'],
+      before  => File[$purge_files],
+    }
+
+    exec { 'jenkins-forensics-watchdog-standdown':
+      command => 'systemctl disable --now jenkins-forensics-watchdog.timer',
+      onlyif  => 'systemctl is-enabled jenkins-forensics-watchdog.timer >/dev/null 2>&1',
       path    => ['/usr/bin', '/bin'],
       before  => File[$purge_files],
     }
