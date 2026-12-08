@@ -33,12 +33,37 @@ KEEP_JFR=${KEEP_JFR_DUMPS:-${KEEP_JFR:-4}}
 COMPRESS_DUMPS=${COMPRESS_DUMPS:-1}
 THR_PCT=${THREAD_PERCENT:-70}
 HIST_PCT=${HISTOGRAM_PERCENT:-80}
-HIST_MAX=${HISTOGRAM_MAX_PERCENT:-92}
+HIST_MAX=${HISTOGRAM_MAX_PERCENT:-85}
 JFR_PCT=${JFR_PERCENT:-88}
 DUMP_PCT=${HEAP_DUMP_PERCENT:-0}
 JCMD=${JCMD:-jcmd}
+JCMD_TIMEOUT=${JCMD_TIMEOUT:-120}
+DUMP_TIMEOUT=${DUMP_TIMEOUT:-1800}
 
 log() { printf 'jenkins-forensics: %s\n' "$*" >&2; }
+
+# jcmd blocks whenever the JVM cannot reach a safepoint: a full GC forced by
+# GC.class_histogram on an almost-full heap, a wedged diagnostic command, an
+# attach mechanism that is still busy with an earlier call. Unbounded, one such
+# call turns this oneshot unit into an hour-long hang that collects nothing -
+# which is what happened on 2026-12-04 (sampler killed by TimeoutStartSec every
+# hour, no heap.csv row written for four days). Every call is bounded and a
+# timeout is logged so the journal names the command that did not answer.
+jcmd_run() {
+  local out=$1 cmd=$2 t=$JCMD_TIMEOUT rc
+  shift 2
+  if [ "$cmd" = GC.heap_dump ]; then t=$DUMP_TIMEOUT; fi
+  if [ "$out" = - ]; then
+    timeout "$t" "$JCMD" "$PID" "$cmd" "$@" 2>/dev/null
+  else
+    timeout "$t" "$JCMD" "$PID" "$cmd" "$@" > "$out" 2>/dev/null
+  fi
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    log "jcmd $cmd timed out after ${t}s: the JVM did not answer attach"
+  fi
+  return $rc
+}
 
 # =============================================================================
 # Evidence maintenance
@@ -170,7 +195,7 @@ START=$(awk '{print $22}' "/proc/$PID/stat" 2>/dev/null || echo 0)
 STATE="$ROOT/state/${PID}-${START}"
 mkdir -p "$STATE" 2>/dev/null || exit 0
 
-info=$("$JCMD" "$PID" GC.heap_info 2>/dev/null) || exit 0
+info=$(jcmd_run - GC.heap_info) || exit 0
 read -r total used < <(printf '%s\n' "$info" \
   | sed -n 's/.*total \([0-9][0-9]*\)K, used \([0-9][0-9]*\)K.*/\1 \2/p' | head -n 1)
 [ -n "${used:-}" ] && [ "${total:-0}" -gt 0 ] || { log "cannot parse GC.heap_info"; exit 0; }
@@ -187,7 +212,7 @@ log "used ${pct}% ($((used / 1024)) MiB / $((total / 1024)) MiB) pid=$PID free=$
 
 # --- baseline: only worth taking while the heap is still small -----------------
 if [ ! -e "$STATE/base" ] && [ "$pct" -lt 50 ]; then
-  if "$JCMD" "$PID" GC.class_histogram > "$ROOT/histogram-$stamp-base.txt" 2>/dev/null; then
+  if jcmd_run "$ROOT/histogram-$stamp-base.txt" GC.class_histogram; then
     : > "$STATE/base"
   fi
 fi
@@ -195,7 +220,7 @@ fi
 # --- >=70%: thread dump + cheap counters (ssh sessions test the Ganymed theory) -
 if [ "$pct" -ge "$THR_PCT" ] && [ ! -e "$STATE/threads" ]; then
   threads="$ROOT/threads-$stamp.txt"
-  if "$JCMD" "$PID" Thread.print > "$threads" 2>/dev/null; then
+  if jcmd_run "$threads" Thread.print; then
     # grep -c prints "0" and exits 1 on no match: capture stdout only, never "|| echo 0".
     connect_threads=$(grep -c 'Connect thread' "$threads" 2>/dev/null)
     timer_threads=$(grep -c 'jenkins.util.Timer' "$threads" 2>/dev/null)
@@ -219,18 +244,18 @@ fi
 # run it above HIST_MAX (a GC at 95% can throw OOM and, with ExitOnOutOfMemoryError,
 # take the controller down). The JFR dump covers that case instead.
 if [ "$pct" -ge "$HIST_PCT" ] && [ "$pct" -lt "$HIST_MAX" ] && [ ! -e "$STATE/histogram" ]; then
-  if "$JCMD" "$PID" GC.class_histogram > "$ROOT/histogram-$stamp-${pct}pct.txt" 2>/dev/null; then
+  if jcmd_run "$ROOT/histogram-$stamp-${pct}pct.txt" GC.class_histogram; then
     : > "$STATE/histogram"
   fi
 fi
 
 # --- >=88%: dump the flight recording (bounded, includes path-to-GC-roots) -----
 if [ "$pct" -ge "$JFR_PCT" ] && [ ! -e "$STATE/jfr" ]; then
-  if ! "$JCMD" "$PID" JFR.check 2>/dev/null | grep -q "name=$JFR_NAME"; then
-    "$JCMD" "$PID" JFR.start name="$JFR_NAME" settings=default disk=true \
-      maxsize=256m maxage=4h path-to-gc-roots=true >/dev/null 2>&1
+  if ! jcmd_run - JFR.check | grep -q "name=$JFR_NAME"; then
+    jcmd_run - JFR.start name="$JFR_NAME" settings=default disk=true \
+      maxsize=256m maxage=4h path-to-gc-roots=true >/dev/null
   fi
-  if "$JCMD" "$PID" JFR.dump name="$JFR_NAME" filename="$ROOT/jfr-$stamp.jfr" >/dev/null 2>&1; then
+  if jcmd_run - JFR.dump name="$JFR_NAME" filename="$ROOT/jfr-$stamp.jfr" >/dev/null; then
     : > "$STATE/jfr"
     log "JFR dumped to $ROOT/jfr-$stamp.jfr"
   fi
@@ -242,10 +267,10 @@ if [ "$DUMP_PCT" -gt 0 ] && [ "$pct" -ge "$DUMP_PCT" ] && [ ! -e "$STATE/dump" ]
     log "refusing heap dump: ${free_mb}MiB free < ${MIN_FREE_MB}MiB"
   else
     out="$ROOT/heap-$stamp.hprof"
-    if "$JCMD" "$PID" GC.heap_dump -gz=1 "$out.gz" >/dev/null 2>&1; then
+    if jcmd_run - GC.heap_dump -gz=1 "$out.gz" >/dev/null; then
       log "gzip heap dump written to $out.gz"
       : > "$STATE/dump"
-    elif "$JCMD" "$PID" GC.heap_dump "$out" >/dev/null 2>&1; then
+    elif jcmd_run - GC.heap_dump "$out" >/dev/null; then
       # Foreground: a backgrounded gzip would die with this oneshot unit and
       # leave the dump uncompressed, which is the bug this script exists to fix.
       log "heap dump written to $out, compressing"

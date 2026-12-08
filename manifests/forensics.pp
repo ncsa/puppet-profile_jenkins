@@ -47,6 +47,8 @@
 # @param thread_percent        Heap % at which one thread dump + fd/ssh counters are taken.
 # @param histogram_percent     Heap % at which one live class histogram is taken (full GC).
 # @param histogram_max_percent Never take that histogram above this % (it forces a full GC).
+# @param jcmd_timeout          Seconds any single jcmd call may take before it is killed.
+# @param dump_timeout          Seconds a GC.heap_dump may take before it is killed.
 # @param jfr_percent           Heap % at which the flight recording is dumped.
 # @param heap_dump_percent     Heap % at which to dump while alive. 0 disables.
 # @param jfr_name              Flight recording name (must match -XX:StartFlightRecording).
@@ -67,7 +69,9 @@ class profile_jenkins::forensics (
   Boolean $compress_dumps        = true,
   Integer $thread_percent        = 70,
   Integer $histogram_percent     = 80,
-  Integer $histogram_max_percent = 92,
+  Integer $histogram_max_percent = 85,
+  Integer $jcmd_timeout          = 120,
+  Integer $dump_timeout          = 1800,
   Integer $jfr_percent           = 88,
   Integer $heap_dump_percent     = 0,
   String  $jfr_name              = 'jenkins',
@@ -145,6 +149,8 @@ class profile_jenkins::forensics (
       "HISTOGRAM_PERCENT=${histogram_percent}",
       "HISTOGRAM_MAX_PERCENT=${histogram_max_percent}",
       "JFR_PERCENT=${jfr_percent}",
+      "JCMD_TIMEOUT=${jcmd_timeout}",
+      "DUMP_TIMEOUT=${dump_timeout}",
       "HEAP_DUMP_PERCENT=${heap_dump_percent}",
     ].join("\n")
 
